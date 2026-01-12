@@ -1,9 +1,9 @@
 {
-  "uuid": "paperwm@paperwm.github.com",
-  "name": "PaperWM",
-  "description": "Tiling window manager with a twist",
-  "url": "https://github.com/paperwm/PaperWM",
+  "uuid": "paperwm-skirvir@tomoglavas.github.com",
+  "name": "PaperWM (Skirvir)",
+  "description": "Tiling window manager with a twist - Skirvir fork with multi-monitor fixes",
+  "url": "https://github.com/tomoglavas/PaperWM",
   "settings-schema": "org.gnome.shell.extensions.paperwm",
   "shell-version": [ "42", "43", "44" ],
-  "version-name": "44.18.1"
+  "version-name": "44.18.1-skirvir"
 }

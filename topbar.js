@@ -19,7 +19,216 @@ const Path = Extension.path;
 const workspaceManager = global.workspace_manager;
 const display = global.display;
 
-var panelBox = Main.layoutManager.panelBox; // exported
+// NOTE: Don't cache panelBox - it can become stale when monitors change
+// (especially with Dash to Panel). Use getPanelBox() instead.
+
+/**
+ * Check if Dash to Panel is active and managing panels
+ */
+function isDashToPanelActive() {
+    return global.dashToPanel && global.dashToPanel.panels && global.dashToPanel.panels.length > 0;
+}
+
+/**
+ * Get Dash to Panel's GSettings (handles custom schema location)
+ */
+function getDashToPanelSettings() {
+    const DTP_SCHEMA = 'org.gnome.shell.extensions.dash-to-panel';
+    const DTP_UUID = 'dash-to-panel@jderose9.github.com';
+
+    try {
+        // Try to get DtP's extension and use its schema dir
+        let dtpExtension = Main.extensionManager.lookup(DTP_UUID);
+        if (dtpExtension && dtpExtension.dir) {
+            let schemaDir = dtpExtension.dir.get_child('schemas');
+            if (schemaDir.query_exists(null)) {
+                let schemaSource = Gio.SettingsSchemaSource.new_from_directory(
+                    schemaDir.get_path(),
+                    Gio.SettingsSchemaSource.get_default(),
+                    false
+                );
+                let schema = schemaSource.lookup(DTP_SCHEMA, true);
+                if (schema) {
+                    return new Gio.Settings({ settings_schema: schema });
+                }
+            }
+        }
+        // Fallback: try global.dashToPanel if available
+        if (global.dashToPanel && global.dashToPanel.extension) {
+            let dtpExt = global.dashToPanel.extension;
+            if (dtpExt.getSettings) {
+                return dtpExt.getSettings();
+            }
+        }
+    } catch (e) {
+        log(`[PaperWM] Error getting DtP settings: ${e.message}`);
+    }
+    return null;
+}
+
+/**
+ * Sync Dash to Panel's primary monitor setting with GNOME's primary monitor
+ * This ensures extensions appear on the correct monitor when primary changes
+ */
+function syncDashToPanelPrimary() {
+    log('[PaperWM] syncDashToPanelPrimary called');
+
+    if (!isDashToPanelActive()) {
+        log('[PaperWM] DtP not active, skipping sync');
+        return;
+    }
+
+    try {
+        let primaryMonitor = Main.layoutManager.primaryMonitor;
+        if (!primaryMonitor) {
+            log('[PaperWM] No primary monitor');
+            return;
+        }
+
+        // Find the index of the primary monitor in GNOME's monitor list
+        let primaryIndex = Main.layoutManager.monitors.indexOf(primaryMonitor);
+        log(`[PaperWM] GNOME primary monitor index: ${primaryIndex}`);
+        if (primaryIndex < 0) return;
+
+        // Get Dash to Panel's settings
+        let dtpSettings = getDashToPanelSettings();
+        if (!dtpSettings) {
+            log('[PaperWM] Could not get Dash to Panel settings');
+            return;
+        }
+
+        let currentDtpPrimary = dtpSettings.get_int('primary-monitor');
+        log(`[PaperWM] DtP primary: ${currentDtpPrimary}, GNOME primary: ${primaryIndex}`);
+
+        if (currentDtpPrimary !== primaryIndex) {
+            log(`[PaperWM] Syncing Dash to Panel primary: ${currentDtpPrimary} -> ${primaryIndex}`);
+            dtpSettings.set_int('primary-monitor', primaryIndex);
+        } else {
+            log('[PaperWM] DtP primary already matches GNOME');
+        }
+    } catch (e) {
+        log(`[PaperWM] Error syncing Dash to Panel primary: ${e.message}`);
+    }
+}
+
+/**
+ * Sync Dash to Panel's per-monitor settings to ensure all monitors have configs
+ * Settings synced: panel-positions, panel-element-positions, panel-sizes
+ */
+function syncDashToPanelMultiMonitor() {
+    log('[PaperWM] syncDashToPanelMultiMonitor called');
+
+    if (!isDashToPanelActive()) {
+        return;
+    }
+
+    let dtpSettings = getDashToPanelSettings();
+    if (!dtpSettings) {
+        log('[PaperWM] Could not get DtP settings for multi-monitor sync');
+        return;
+    }
+
+    // Get all connected monitor indices
+    let monitorIndices = Main.layoutManager.monitors.map((m, i) => i.toString());
+    log(`[PaperWM] Connected monitors: ${monitorIndices.join(', ')}`);
+
+    // Settings to sync (key -> default value generator)
+    const settingsToSync = {
+        'panel-positions': (existing) => existing || 'TOP',
+        'panel-sizes': (existing) => existing || 36,
+        'panel-element-positions': (existing) => existing || [
+            {"element":"showAppsButton","visible":true,"position":"stackedTL"},
+            {"element":"taskbar","visible":true,"position":"stackedTL"},
+            {"element":"leftBox","visible":true,"position":"stackedTL"},
+            {"element":"activitiesButton","visible":true,"position":"stackedTL"},
+            {"element":"centerBox","visible":true,"position":"centerMonitor"},
+            {"element":"dateMenu","visible":true,"position":"centerMonitor"},
+            {"element":"rightBox","visible":true,"position":"stackedBR"},
+            {"element":"systemMenu","visible":true,"position":"stackedBR"},
+            {"element":"desktopButton","visible":false,"position":"stackedBR"}
+        ],
+    };
+
+    for (let [settingKey, defaultFn] of Object.entries(settingsToSync)) {
+        try {
+            let rawValue = dtpSettings.get_string(settingKey);
+            let config = {};
+
+            // Parse existing config
+            try {
+                config = JSON.parse(rawValue);
+            } catch (e) {
+                log(`[PaperWM] Could not parse ${settingKey}, starting fresh`);
+            }
+
+            // Find a template from an existing monitor config
+            let templateValue = null;
+            for (let idx of Object.keys(config)) {
+                templateValue = config[idx];
+                break;
+            }
+
+            // Ensure all monitors have settings
+            let modified = false;
+            for (let idx of monitorIndices) {
+                if (!(idx in config)) {
+                    config[idx] = defaultFn(templateValue);
+                    modified = true;
+                    log(`[PaperWM] Added ${settingKey} for monitor ${idx}`);
+                }
+            }
+
+            // Write back if modified
+            if (modified) {
+                let newValue = JSON.stringify(config);
+                dtpSettings.set_string(settingKey, newValue);
+                log(`[PaperWM] Updated ${settingKey}: ${newValue}`);
+            }
+        } catch (e) {
+            log(`[PaperWM] Error syncing ${settingKey}: ${e.message}`);
+        }
+    }
+}
+
+/**
+ * Get the panel for a specific monitor when Dash to Panel is active
+ * @param {Meta.Monitor} monitor - The monitor to get the panel for
+ * @returns {Object|null} The Dash to Panel panel object or null
+ */
+function getDashToPanelForMonitor(monitor) {
+    if (!isDashToPanelActive() || !monitor) return null;
+    return global.dashToPanel.panels.find(p => p.monitor === monitor) || null;
+}
+
+/**
+ * Get the appropriate panelBox, with Dash to Panel support
+ * @param {Meta.Monitor} monitor - Optional monitor for multi-monitor setups
+ */
+var getPanelBox = function(monitor) {
+    // If Dash to Panel is active, try to get its panel for this monitor
+    if (isDashToPanelActive()) {
+        let dtpPanel = getDashToPanelForMonitor(monitor || Main.layoutManager.primaryMonitor);
+        if (dtpPanel && dtpPanel.panelBox) {
+            return dtpPanel.panelBox;
+        }
+    }
+    // Fallback to GNOME's default panelBox
+    return Main.layoutManager.panelBox;
+}
+
+// Exported for backward compatibility - other modules use TopBar.panelBox
+// This proxy re-fetches properties on each access (not cached)
+// Uses primary monitor's panel by default
+var panelBox = {
+    get height() { return getPanelBox().height; },
+    get width() { return getPanelBox().width; },
+    get x() { return getPanelBox().x; },
+    get y() { return getPanelBox().y; },
+    get scale_y() { return getPanelBox().scale_y; },
+    set scale_y(v) { getPanelBox().scale_y = v; },
+    show() { getPanelBox().show(); },
+    hide() { getPanelBox().hide(); },
+};
 
 // From https://developer.gnome.org/hig-book/unstable/design-color.html.en
 let colors = [
@@ -641,10 +850,24 @@ function enable () {
         fixFocusModeIcon();
     });
 
-    signals.connect(panelBox, 'show', () => {
+    // Handle monitor configuration changes (e.g., primary monitor switch)
+    // Critical for multi-monitor setups and Dash to Panel compatibility
+    signals.connect(Main.layoutManager, 'monitors-changed', () => {
+        log('[PaperWM] monitors-changed signal received');
+        // Sync Dash to Panel settings for all monitors
+        syncDashToPanelPrimary();
+        syncDashToPanelMultiMonitor();
         fixTopBar();
     });
-    signals.connect(panelBox, 'hide', () => {
+
+    // Also sync on startup
+    syncDashToPanelPrimary();
+    syncDashToPanelMultiMonitor();
+
+    signals.connect(getPanelBox(), 'show', () => {
+        fixTopBar();
+    });
+    signals.connect(getPanelBox(), 'hide', () => {
         fixTopBar();
     });
     /**
@@ -668,7 +891,18 @@ function disable() {
 
     screenSignals.forEach(id => workspaceManager.disconnect(id));
     screenSignals = [];
-    panelBox.scale_y = 1;
+
+    // Reset all panels (Dash to Panel aware)
+    if (isDashToPanelActive()) {
+        global.dashToPanel.panels.forEach(p => {
+            if (p.panelBox) {
+                p.panelBox.scale_y = 1;
+                p.panelBox.show();
+            }
+        });
+    } else {
+        Main.layoutManager.panelBox.scale_y = 1;
+    }
     gsettings = null;
 }
 
@@ -706,9 +940,13 @@ function fixStyle() {
 }
 
 function fixTopBar() {
-    let space = Tiling?.spaces?.monitors?.get(panelMonitor()) ?? false;
+    let monitor = panelMonitor();
+    let space = Tiling?.spaces?.monitors?.get(monitor) ?? false;
     if (!space)
         return;
+
+    // Get the correct panelBox for this monitor (Dash to Panel aware)
+    let pb = getPanelBox(monitor);
 
     let normal = !Main.overview.visible && !Tiling.inPreview;
     // selected is current (tiled) selected window (can be different to focused window)
@@ -719,15 +957,15 @@ function fixTopBar() {
     let fullscreen = focusIsFloatOrScratch ? focused.fullscreen : selected && selected.fullscreen;
 
     if (normal && !space.showTopBar) {
-        panelBox.scale_y = 0; // Update the workarea to support hide top bar
-        panelBox.hide();
+        pb.scale_y = 0; // Update the workarea to support hide top bar
+        pb.hide();
     }
     else if (normal && fullscreen) {
-        panelBox.hide();
+        pb.hide();
     }
     else {
-        panelBox.scale_y = 1;
-        panelBox.show();
+        pb.scale_y = 1;
+        pb.show();
     }
 }
 
